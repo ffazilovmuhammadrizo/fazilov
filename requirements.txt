@@ -1,0 +1,133 @@
+# O'rnatish: pip install "python-telegram-bot[job-queue]==21.6"
+# Ishga tushirish: BOT_TOKEN va ADMIN_ID muhit o'zgaruvchilarini bering, so'ng: python bot.py
+import asyncio, json, os
+from telegram import Update, ReplyKeyboardMarkup
+from telegram.error import Forbidden, RetryAfter, TelegramError, ChatMigrated
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+TOKEN = os.environ["9292114610:AAExPiY7p1eoilsRLgW8IkMLs6AeraIFr_0"]
+ADMIN_ID = int(os.environ["8778158808"])
+FILE = "data.json"
+MIN_INTERVAL = 15  # daqiqa
+
+data = {"templates": [], "groups": {}, "interval": 15, "limit": 10, "running": False, "next": 0}
+if os.path.exists(FILE):
+    with open(FILE, encoding="utf-8") as f:
+        data.update(json.load(f))
+
+def save():
+    with open(FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+ADD, DEL, LIMIT, INTERVAL = "➕ Shablon qo'shish", "🗑 Shablon o'chirish", "👥 Guruhlar soni", "⏱ Interval"
+START, STOP, STATUS = "▶️ Boshlash", "⏹ To'xtatish", "📊 Holat"
+MENU = ReplyKeyboardMarkup([[ADD, DEL], [LIMIT, INTERVAL], [START, STOP], [STATUS]], resize_keyboard=True)
+
+async def send_job(context: ContextTypes.DEFAULT_TYPE):
+    if not data["templates"]:
+        return
+    text = data["templates"][data["next"] % len(data["templates"])]
+    data["next"] += 1
+    for chat_id in list(data["groups"])[: data["limit"]]:
+        try:
+            await context.bot.send_message(int(chat_id), text)
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except ChatMigrated as e:
+            data["groups"][str(e.new_chat_id)] = data["groups"].pop(chat_id)
+        except Forbidden:
+            data["groups"].pop(chat_id)  # bot guruhdan chiqarilgan
+        except TelegramError as e:
+            print(chat_id, e)
+        await asyncio.sleep(2)
+    save()
+
+def schedule(app, first=5):
+    for job in app.job_queue.get_jobs_by_name("send"):
+        job.schedule_removal()
+    if data["running"]:
+        app.job_queue.run_repeating(send_job, interval=data["interval"] * 60, first=first, name="send")
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("Bot tayyor.", reply_markup=MENU)
+
+async def connect(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Guruh admini /ulash yozsa, guruh ro'yxatga qo'shiladi. /uzish olib tashlaydi."""
+    chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+    anonymous = msg.sender_chat and msg.sender_chat.id == chat.id
+    if not anonymous:
+        member = await chat.get_member(user.id)
+        if member.status not in ("administrator", "creator"):
+            return await msg.reply_text("Faqat guruh admini ulay oladi.")
+    if msg.text.startswith("/uzish"):
+        data["groups"].pop(str(chat.id), None)
+        answer = "Guruh uzildi."
+    else:
+        data["groups"][str(chat.id)] = chat.title
+        answer = "Guruh ulandi ✅"
+    save()
+    await msg.reply_text(answer)
+
+async def panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text
+    reply = lambda t: update.message.reply_text(t, reply_markup=MENU)
+    prompts = {
+        ADD: "Shablon matnini yuboring:",
+        DEL: "O'chiriladigan shablon raqamini yuboring:\n" + "\n".join(
+            f"{i}. {t[:40]}" for i, t in enumerate(data["templates"], 1)),
+        LIMIT: "Nechta guruhga tarqatilsin?",
+        INTERVAL: f"Necha daqiqada bir? (kamida {MIN_INTERVAL})",
+    }
+    if text in prompts:
+        context.user_data["state"] = text
+        return await reply(prompts[text][:4000])
+    if text in (START, STOP):
+        context.user_data.pop("state", None)
+        if text == START and not (data["templates"] and data["groups"]):
+            return await reply("Avval shablon qo'shing va guruh ulang.")
+        data["running"] = text == START
+        save()
+        schedule(context.application)
+        return await reply("Tarqatish boshlandi." if data["running"] else "To'xtatildi.")
+    if text == STATUS:
+        context.user_data.pop("state", None)
+        return await reply(
+            f"Shablonlar: {len(data['templates'])}\nUlangan guruhlar: {len(data['groups'])}\n"
+            f"Limit: {data['limit']}\nInterval: {data['interval']} daqiqa\n"
+            f"Ishlayapti: {'ha' if data['running'] else 'yoq'}")
+
+    state = context.user_data.get("state")
+    if state == ADD:
+        data["templates"].append(text)
+    elif state in (DEL, LIMIT, INTERVAL):
+        if not text.isdecimal() or int(text) < 1:
+            return await reply("Musbat son yuboring.")
+        n = int(text)
+        if state == DEL:
+            if n > len(data["templates"]):
+                return await reply("Bunday raqam yo'q.")
+            data["templates"].pop(n - 1)
+        elif state == LIMIT:
+            data["limit"] = n
+        else:
+            data["interval"] = max(n, MIN_INTERVAL)
+            schedule(context.application, first=data["interval"] * 60)
+    else:
+        return await reply("Tugmalardan birini tanlang.")
+    context.user_data.pop("state")
+    save()
+    await reply("Saqlandi ✅")
+
+async def post_init(app):
+    schedule(app)
+
+def main():
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    owner = filters.User(ADMIN_ID) & filters.ChatType.PRIVATE
+    app.add_handler(CommandHandler("start", start, filters=owner))
+    app.add_handler(CommandHandler(["ulash", "uzish"], connect, filters=filters.ChatType.GROUPS))
+    app.add_handler(MessageHandler(owner & filters.TEXT & ~filters.COMMAND, panel))
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
